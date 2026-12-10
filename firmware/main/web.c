@@ -9,6 +9,7 @@
 #include "esp_netif.h"
 #include "cJSON.h"
 #include "settings.h"
+#include "ota.h"
 
 #define RING 6144
 static char ring[RING];
@@ -64,6 +65,10 @@ static const char PAGE[]=
 "<div class='row'><button>Save</button><span id='msg'></span></div></form>"
 "<h2><span>Cameras</span><button class='g' id='cr'>Reload</button></h2>"
 "<div id='cams'></div><div style='margin-top:8px;display:flex;gap:10px;align-items:center'><button id='cs'>Save cameras</button><span id='cm'></span></div>"
+"<h2>Firmware update</h2><p id='fwinfo'>Loading firmware information...</p>"
+"<form id='ota'><label>Firmware</label><input id='fwfile' type='file' accept='.bin' required>"
+"<label>Update key</label><input id='fwkey' type='password' placeholder='Current encoder key' autocomplete='off' required>"
+"<div class='row'><button id='fwbutton'>Upload and reboot</button><span id='fwmsg' role='status'></span></div></form>"
 "<h2><span>Logs</span><button class='g' id='pause'>Pause</button><button class='g' id='clear'>Clear</button></h2>"
 "<div id='log'></div></main><script>"
 "var $=function(i){return document.getElementById(i)},nxt=0,carry='',paused=false,box=$('log');"
@@ -92,6 +97,19 @@ static const char PAGE[]=
 "$('cs').onclick=async function(){var ids=cams.filter(function(c){return c.enabled}).map(function(c){return c.id});"
 "if(!ids.length){$('cm').textContent='Select at least one camera';return}"
 "var r=await fetch('/api/cameras',{method:'POST',body:JSON.stringify({ids:ids})});$('cm').textContent=r.ok?'Saved':'Rejected: '+await r.text();if(r.ok)loadCams()};"
+"var uploading=false,maxFirmware=0;"
+"fetch('/api/ota').then(r=>r.json()).then(c=>{maxFirmware=c.max_bytes;"
+"$('fwinfo').textContent='Version '+c.version+' (built '+c.built+'). '+(maxFirmware?'Choose protect_viewer.bin. Updates require the current encoder key.':'Install the OTA flash layout over USB first.');"
+"$('fwbutton').disabled=!maxFirmware}).catch(()=>{$('fwinfo').textContent='Firmware information unavailable';$('fwbutton').disabled=true});"
+"$('ota').onsubmit=function(e){e.preventDefault();var file=$('fwfile').files[0],key=$('fwkey').value;"
+"if(uploading||!file||!key)return;if(!maxFirmware||file.size>maxFirmware){$('fwmsg').textContent='Firmware exceeds the available update slot';return}"
+"uploading=true;$('fwbutton').disabled=true;var x=new XMLHttpRequest();x.open('POST','/api/ota');"
+"x.setRequestHeader('Authorization','Bearer '+key);x.setRequestHeader('Content-Type','application/octet-stream');x.timeout=330000;"
+"x.upload.onprogress=function(p){$('fwmsg').textContent=p.lengthComputable?'Uploading '+Math.round(100*p.loaded/p.total)+'%':'Uploading...'};"
+"x.onload=function(){uploading=false;$('fwbutton').disabled=false;$('fwkey').value='';$('fwmsg').textContent=x.responseText;"
+"if(x.status===200){$('fwbutton').disabled=true;setTimeout(()=>location.reload(),8000)}};"
+"x.onerror=x.ontimeout=function(){uploading=false;$('fwbutton').disabled=false;$('fwmsg').textContent='Connection lost. Reload to check firmware before retrying.'};"
+"$('fwmsg').textContent='Uploading...';x.send(file)};"
 "loadCams();poll();</script></body></html>";
 
 static esp_err_t h_root(httpd_req_t *r) {
@@ -207,5 +225,6 @@ void web_start(const web_hooks_t *h) {
         {.uri="/log",.method=HTTP_GET,.handler=h_log},
     };
     for(unsigned i=0;i<sizeof uris/sizeof uris[0];i++) httpd_register_uri_handler(srv,&uris[i]);
+    ota_register(srv);
     ESP_LOGI("web","http server started on port %d",cfg.server_port);
 }

@@ -29,6 +29,7 @@
 #include "settings.h"
 #include "ui.h"
 #include "web.h"
+#include "ota.h"
 #if __has_include("provision.h")
 #include "provision.h"
 #else
@@ -53,6 +54,7 @@ static _Atomic unsigned received_bytes;
 static int64_t last_input;
 static int64_t selected_at;
 static TaskHandle_t render_handle,touch_handle,network_handle;
+static _Atomic bool startup_complete;
 static uint32_t stream_gen;
 static int64_t wifi_retry_at;
 static unsigned wifi_backoff=500;
@@ -119,7 +121,8 @@ static void event(void *a,esp_event_base_t base,int32_t id,void *data) {
 // Called after the user picks a network on the device.
 static void apply_wifi(void) {
     settings_t s; settings_get(&s);
-    wifi_config_t c={0};
+    // Compare every matching AP before connecting, including APs on later channels.
+    wifi_config_t c={.sta={.scan_method=WIFI_ALL_CHANNEL_SCAN,.sort_method=WIFI_CONNECT_AP_BY_SIGNAL}};
     memcpy(c.sta.ssid,s.ssid,strnlen(s.ssid,sizeof c.sta.ssid));
     memcpy(c.sta.password,s.pass,strnlen(s.pass,sizeof c.sta.password));
     esp_wifi_set_config(WIFI_IF_STA,&c);
@@ -331,6 +334,7 @@ static bool current_display(void *ctx) {
     viewer_state_t s=snapshot(); return !s.off&&s.generation==*(uint32_t *)ctx;
 }
 static void render_task(void *arg) {
+    bool boot_confirmed=false,display_started=false;
     uint16_t *video=heap_caps_calloc(PIXELS,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     uint16_t *canvas=heap_caps_malloc(PIXELS*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT); assert(video&&canvas);
     uint8_t *work=heap_caps_malloc(8192,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT); assert(work);
@@ -400,6 +404,7 @@ static void render_task(void *arg) {
             viewer_state_t current=snapshot();
             if(current.generation==s.generation&&!current.off) {
                 int64_t begin=esp_timer_get_time(); bool complete=board_present(canvas,current_display,&s.generation);
+                if(complete) display_started=true;
                 if(complete&&redraw) displayed++;
                 if(complete&&video_gen==s.generation&&reported_gen!=s.generation) {
                     lock();int64_t selected=selected_at;unlock();
@@ -412,6 +417,7 @@ static void render_task(void *arg) {
             shown_gen=s.generation;shown_controls=show;overlay_at=now;shown_age=age;
             snprintf(shown_label,sizeof shown_label,"%s",label);
         }
+        if(display_started && startup_complete && !boot_confirmed) {ota_confirm_boot();boot_confirmed=true;}
         if(now>next_stats) {
             wifi_ap_record_t ap;int rssi=esp_wifi_sta_get_ap_info(&ap)==ESP_OK?ap.rssi:0;
             unsigned bytes=received_bytes;
@@ -440,6 +446,7 @@ void app_main(void) {
         publish(NULL,card_start,card_end-card_start);
         assert(xTaskCreate(render_task,"render",6144,NULL,4,&render_handle)==pdPASS);
         assert(xTaskCreate(touch_task,"touch",4096,NULL,5,&touch_handle)==pdPASS);
+        startup_complete=true;
         return;
     }
     ESP_ERROR_CHECK(nvs_flash_init());settings_init();ESP_ERROR_CHECK(esp_netif_init());ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -447,7 +454,8 @@ void app_main(void) {
     wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,event,NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,event,NULL));
-    wifi_config_t cfg={0}; settings_t saved; settings_get(&saved);
+    wifi_config_t cfg={.sta={.scan_method=WIFI_ALL_CHANNEL_SCAN,.sort_method=WIFI_CONNECT_AP_BY_SIGNAL}};
+    settings_t saved; settings_get(&saved);
     memcpy(cfg.sta.ssid,saved.ssid,strnlen(saved.ssid,sizeof cfg.sta.ssid));
     memcpy(cfg.sta.password,saved.pass,strnlen(saved.pass,sizeof cfg.sta.password));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -457,4 +465,5 @@ void app_main(void) {
     assert(xTaskCreate(render_task,"render",6144,NULL,4,&render_handle)==pdPASS);
     assert(xTaskCreate(touch_task,"touch",4096,NULL,5,&touch_handle)==pdPASS);
     assert(xTaskCreate(network_task,"network",12288,NULL,3,&network_handle)==pdPASS);
+    startup_complete=true;
 }

@@ -280,22 +280,33 @@ idf.py build
 idf.py -p YOUR_USB_PORT flash monitor
 ```
 
-**Windows (PowerShell)** (IDF checkout at `C:\Users\YOU\esp\v6.1\esp-idf`; use `COMx` for the port):
+**Windows (PowerShell)** (IDF checkout at `$HOME\esp\v6.1\esp-idf`). Start in the repository root and activate ESP-IDF in each new PowerShell window:
 
 ```powershell
 # Allow the unsigned export script for this window only (not a system change):
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+# Make the installed ESP-IDF Python available to the activation script:
+$env:PATH = "$HOME\.espressif\python_env\idf6.1_py3.13_env\Scripts;$env:PATH"
 # The leading ". " is required so the environment applies to this session:
-. C:\Users\YOU\esp\v6.1\esp-idf\export.ps1
-Copy-Item firmware\main\provision.example.h firmware\main\provision.h
-# Edit provision.h: SSID/password, gateway URL and token from the Pi.
-cd firmware
-idf.py set-target esp32s3
+. "$HOME\esp\v6.1\esp-idf\export.ps1"
+
+# First setup only; preserve any existing provisioning:
+if (-not (Test-Path firmware\main\provision.h)) {
+    Copy-Item firmware\main\provision.example.h firmware\main\provision.h
+}
+# On first setup, edit provision.h: SSID/password, gateway URL and token from the Pi.
+Set-Location firmware
 idf.py build
+
+# Connect a USB data cable and replace COM3 with the viewer's actual port:
 idf.py -p COM3 flash monitor
 ```
 
-On Windows, `export.bat` only works from `cmd.exe`: run from PowerShell it activates a child shell that exits, so `idf.py` is not found afterwards. The Tools Installer also adds an "ESP-IDF PowerShell" shortcut that does all of this for you. Find your port in Device Manager under Ports (COM & LPT). The build downloads exact component versions and uses the checked-in `dependencies.lock` with component hashes. Defaults select 16 MB flash, octal 80 MHz PSRAM and a 6 MB factory application partition. The rest of flash is deliberately unassigned. USB firmware updates are used for this release; OTA is not implemented.
+`$HOME` (or `$env:USERPROFILE`) is the PowerShell equivalent of Command Prompt's `%USERPROFILE%`. Adjust the IDF/Python paths if your installation differs. If already in the `firmware` directory, run the activation commands there, skip the provisioning block and `Set-Location firmware`, then build/flash. The ESP32-S3 target is already selected by this project's defaults; routine updates do not need `set-target` or `erase-flash`. Press **Ctrl+]** to exit the serial monitor.
+
+The initial OTA installation needs the complete USB `flash` above to install the bootloader, partition table, initial OTA data and app while preserving saved NVS settings. After that, build future updates with `idf.py build` and upload `build\protect_viewer.bin` through **Firmware update** on the viewer's web page; see [OTA firmware updates](#ota-firmware-updates).
+
+On Windows, `export.bat` only works from `cmd.exe`: run from PowerShell it activates a child shell that exits, so `idf.py` is not found afterwards. The Tools Installer also adds an "ESP-IDF PowerShell" shortcut that does all of this for you. Find your port in Device Manager under Ports (COM & LPT). The build downloads exact component versions and uses the checked-in `dependencies.lock` with component hashes. Defaults select 16 MB flash and octal 80 MHz PSRAM. The flash layout preserves the existing NVS, PHY and 6 MB factory app at their original offsets, adds two 4.5 MiB OTA app slots, and reserves 8 KiB for OTA boot selection.
 
 First set `VIEWER_BRINGUP_ONLY=1`: boot should show the embedded native JPEG color bars, readable landscape labels and tap controls. Verify touch coordinates/gesture directions and brightness. This mode does not start Wi-Fi. After validating the display, set it to 0, provision one camera on the Pi, confirm live video, then add cameras in the desired order.
 
@@ -306,6 +317,23 @@ Tap to toggle controls. Bottom thirds dim, brighten, and select the next camera;
 Provisioning secrets are excluded by `.gitignore` but present in the resulting firmware image. Protect local binaries and build artifacts. Production flash encryption/secure boot are separate provisioning work, not enabled here. Library HTTP/TLS errors may include the gateway hostname, never the source camera URLs; do not put credentials in the gateway URL.
 
 USB recovery: use a data cable; hold BOOT, press/release RESET, release BOOT, then flash the native USB serial/JTAG port. If the board has no RESET button, hold BOOT while reconnecting power. Use `idf.py -p PORT flash`; use `erase-flash` only when deliberately resetting NVS. Keep a known-good `build` export including bootloader, partition table, application and `flash_args`. Restore all files with their original offsets using esptool's `write_flash @flash_args`, from that export directory. Back up vendor firmware before first replacement if you need to recover its original demo. Do not erase the device just to update the application.
+
+## OTA firmware updates
+
+Installing OTA support requires one initial **USB flash of the complete build**, including the new bootloader, partition table, initial OTA data and application (`idf.py -p COMx flash` from an activated ESP-IDF shell in `firmware`). Do not upload just the application to a device with the old partition table. Existing settings in NVS are preserved; do not use `erase-flash`. Keep your known-good USB recovery export first.
+
+Fresh builds enable app rollback through `sdkconfig.defaults`. If reusing an older `sdkconfig`, enable `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` under **Bootloader config** in `idf.py menuconfig` before building; the build rejects configurations without it. Rollback follows the [ESP-IDF OTA lifecycle](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/ota.html).
+
+After that installation:
+
+1. Build with `idf.py build` in `firmware`.
+2. Open `http://<device-ip>/` and find **Firmware update**.
+3. Select `firmware/build/protect_viewer.bin`, enter the current encoder/gateway key, and choose **Upload and reboot**. Upload the application binary, not a bootloader, partition table or merged flash image.
+4. The page shows upload progress and reloads after reboot. Check its firmware version/build date and live logs afterward.
+
+The update uses `POST /api/ota` with a raw application-image body and `Authorization: Bearer <current encoder key>`. `GET /api/ota` returns version, build date, running partition and maximum upload size without exposing the key. OTA uploads are authenticated even though the existing settings/log page remains unauthenticated. Both use plain HTTP: keep access on a trusted LAN. Firmware images include compiled provisioning defaults; protect them like credentials. Image validation checks format, target chip, integrity and the project name; it is not a cryptographic publisher signature unless you separately provision secure boot/signed updates.
+
+Uploads write only the inactive OTA slot, up to 4.5 MiB. Invalid, oversized or interrupted uploads leave the currently selected firmware intact. A fully received image is validated before its boot selection changes. Keep the device powered during installation. On its first boot, an OTA image is confirmed after the display presents successfully and application tasks have started; a reset before confirmation triggers ESP-IDF rollback on the following boot. This is a startup check, not a camera/network health test, and it cannot recover from every later runtime failure. The original factory image remains available for USB recovery. Keep the OTA layout and rollback setting in subsequent builds.
 
 ## Tests, troubleshooting, updates
 
@@ -347,6 +375,8 @@ For updates, preserve a tagged built image (`docker image tag IMAGE_ID viewer-ga
 ## Runtime settings (device and web)
 
 Values in `provision.h` are only defaults; anything saved at runtime is stored in NVS and wins.
+
+Wi-Fi connections scan all channels and rank matching access points by signal strength, both at startup and after a Wi-Fi settings change. This selects the strongest eligible AP found during connection; it does not add continuous roaming while connected. Controller-side AP restrictions still apply.
 
 - **Device:** tap the gear in the top-right of the video view. Settings shows Wi-Fi status, the device IP and the web URL. *Scan Wi-Fi* lists networks; tap one and type the password on the on-screen keyboard (lowercase letters show cyan, uppercase white). Open networks join immediately.
 - **Web:** browse to `http://<device-ip>/` to set the encoder IP, port and key (the key is write-only; it is never sent back to the page). Saving reloads the camera list. The same page streams the device's log output live, like an ESPHome device page.
