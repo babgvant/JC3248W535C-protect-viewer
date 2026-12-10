@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import hmac
+import itertools
 import logging
 import os
 import random
@@ -14,6 +15,13 @@ LOG = logging.getLogger('gateway')
 CFG = web.AppKey('config', dict)
 WORKERS = web.AppKey('workers', dict)
 ADMISSION = web.AppKey('admission', asyncio.Lock)
+CONNECTION_IDS = itertools.count(1)
+
+
+class StreamWriteTimeout(asyncio.TimeoutError):
+    def __init__(self, buffered_bytes):
+        self.buffered_bytes = buffered_bytes
+        super().__init__()
 
 
 class Worker:
@@ -93,9 +101,13 @@ class Worker:
                             for q in tuple(self.clients):
                                 if q.full(): q.get_nowait()
                                 q.put_nowait((self.sequence, self.last_frame, frame))
-                except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+                except (OSError, RuntimeError, ValueError, asyncio.TimeoutError) as exc:
                     self.failures += 1
-                    LOG.warning('camera=%s source unavailable; retry in %.1fs', self.camera['id'], delay)
+                    reason = ('source_read_timeout' if isinstance(exc, asyncio.TimeoutError) else
+                              'source_process_error' if isinstance(exc, OSError) else
+                              'invalid_jpeg' if isinstance(exc, ValueError) else 'source_ended')
+                    LOG.warning('camera=%s source unavailable reason=%s ffmpeg_returncode=%s retry_s=%.1f',
+                                self.camera['id'], reason, self.proc.returncode if self.proc else None, delay)
                 finally:
                     await self.terminate()
                 await asyncio.sleep(delay + random.uniform(0, delay / 4))
@@ -135,9 +147,10 @@ async def bounded_write(response, request, data):
     try:
         done, _ = await asyncio.wait({task}, timeout=1)
         if not done:
+            buffered_bytes = request.transport.get_write_buffer_size() if request.transport else 0
             if request.transport: request.transport.abort()
             with contextlib.suppress(ConnectionError): await task
-            raise asyncio.TimeoutError()
+            raise StreamWriteTimeout(buffered_bytes)
         await task
     finally:
         if not task.done():
@@ -159,24 +172,72 @@ async def stream(request):
             if sum(w.task is not None for w in app[WORKERS].values()) >= app[CFG]['max_workers']:
                 raise web.HTTPServiceUnavailable(text='worker limit')
         q = worker.subscribe()
+    connection_id = next(CONNECTION_IDS)
+    peer = request.remote or '-'
+    started = time.monotonic()
+    phase, reason, error_type, error_number = 'prepare', 'internal_error', '-', None
+    frames_sent = bytes_sent = last_sequence = attempted_sequence = 0
+    last_write_ms = max_write_ms = 0
+    buffered_bytes = None
+    LOG.info('camera=%s connection=%s peer=%s event=stream_open', worker.camera['id'], connection_id, peer)
     response = web.StreamResponse(headers={'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
                                           'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
     try:
         await response.prepare(request)
+        if request.transport is None: raise ConnectionError()
         request.transport.set_write_buffer_limits(high=32768, low=8192)
+        phase = 'wait_first_frame'
         item = await next_frame(q, request, app[CFG].get('source_timeout', 8))
         while True:
             seq, stamp, frame = item
-            if time.monotonic() - stamp > 1: raise asyncio.TimeoutError()
+            attempted_sequence = seq
+            if time.monotonic() - stamp > 1:
+                reason = 'stale_queued_frame'
+                raise asyncio.TimeoutError()
             header = (f'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n'
                       f'X-Sequence: {seq}\r\n\r\n').encode()
-            await bounded_write(response, request, header + frame + b'\r\n')
+            phase = 'write_frame'
+            write_started = time.monotonic()
+            data = header + frame + b'\r\n'
+            try:
+                await bounded_write(response, request, data)
+            finally:
+                last_write_ms = (time.monotonic() - write_started) * 1000
+                max_write_ms = max(max_write_ms, last_write_ms)
+            frames_sent += 1
+            bytes_sent += len(data)
+            last_sequence = seq
+            phase = 'wait_next_frame'
             item = await next_frame(q, request, 4)
-    except (ConnectionError, asyncio.TimeoutError):
+    except (ConnectionError, asyncio.TimeoutError) as exc:
+        error_type, error_number = type(exc).__name__, getattr(exc, 'errno', None)
+        if isinstance(exc, StreamWriteTimeout):
+            reason = 'client_write_timeout'
+            buffered_bytes = exc.buffered_bytes
+        elif isinstance(exc, ConnectionError):
+            reason = 'client_connection_error'
+        elif reason != 'stale_queued_frame':
+            reason = 'source_start_timeout' if phase == 'wait_first_frame' else 'source_stall_timeout'
         if not response.prepared: raise web.HTTPBadGateway(text='source unavailable')
         if request.transport: request.transport.close()
+    except asyncio.CancelledError:
+        reason = 'handler_cancelled'
+        raise
+    except Exception as exc:
+        error_type, error_number = type(exc).__name__, getattr(exc, 'errno', None)
+        raise
     finally:
         worker.unsubscribe(q)
+        if buffered_bytes is None:
+            buffered_bytes = request.transport.get_write_buffer_size() if request.transport else 0
+        age = time.monotonic() - worker.last_frame if worker.last_frame else -1
+        LOG.info('camera=%s connection=%s peer=%s event=stream_close reason=%s phase=%s '
+                 'duration_s=%.3f frames_sent=%s bytes_sent=%s last_sequence=%s attempted_sequence=%s '
+                 'last_write_ms=%.1f max_write_ms=%.1f buffered_bytes=%s source_age_s=%.3f '
+                 'source_failures=%s error_type=%s errno=%s',
+                 worker.camera['id'], connection_id, peer, reason, phase, time.monotonic()-started,
+                 frames_sent, bytes_sent, last_sequence, attempted_sequence, last_write_ms, max_write_ms,
+                 buffered_bytes, age, worker.failures, error_type, error_number)
     return response
 
 
@@ -203,7 +264,8 @@ def create_app(cfg, spawn=asyncio.create_subprocess_exec):
 
 
 if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s',
+                        datefmt='%Y-%m-%dT%H:%M:%S%z')
     # Disable access logging: never log credentials or source URLs.
     web.run_app(create_app(load_config(os.getenv('VIEWER_CONFIG', '/config/config.json'))),
                 host='0.0.0.0', port=8080, access_log=None, shutdown_timeout=5)

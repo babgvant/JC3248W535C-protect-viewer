@@ -1,11 +1,14 @@
 import asyncio
 import contextlib
 import sys
+import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gateway'))
 from media import JPEGFrames, MAX_FRAME, command, rtsp_input_options
-from server import Worker, create_app, WORKERS
+from server import Worker, create_app, WORKERS, CFG, ADMISSION, stream, bounded_write, StreamWriteTimeout
 from aiohttp.test_utils import TestClient, TestServer
 
 JPEG = b'\xff\xd8test\xff\xd9'
@@ -202,6 +205,63 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             responses=await asyncio.gather(*(client.get('/v1/stream/test',headers=headers) for _ in range(5)))
             self.assertEqual(sorted(r.status for r in responses),[200,503,503,503,503])
             for r in responses:r.close()
+
+    async def test_disconnect_logs_identify_each_failure_without_secrets(self):
+        secret = 'private-token-and-source-url'
+        for expected, frame_result, write_error, phase in (
+            ('source_start_timeout', asyncio.TimeoutError(secret), None, 'wait_first_frame'),
+            ('source_stall_timeout', 'frame', None, 'wait_next_frame'),
+            ('stale_queued_frame', 'stale', None, 'wait_first_frame'),
+            ('client_write_timeout', 'frame', StreamWriteTimeout(33000), 'write_frame'),
+            ('client_connection_error', 'frame', ConnectionResetError(104, secret), 'write_frame'),
+            ('client_connection_error', ConnectionResetError(104, secret), None, 'wait_first_frame'),
+            ('handler_cancelled', asyncio.CancelledError(), None, 'wait_first_frame'),
+        ):
+            with self.subTest(reason=expected, phase=phase):
+                worker = SimpleNamespace(camera=dict(CAM, url=secret), clients=set(), task=object(),
+                                         last_frame=time.monotonic(), failures=7,
+                                         subscribe=Mock(return_value=asyncio.Queue()), unsubscribe=Mock())
+                cfg = dict(token=secret, max_clients=2, max_workers=1)
+                request = SimpleNamespace(app={CFG: cfg, WORKERS: {'test': worker}, ADMISSION: asyncio.Lock()},
+                                          match_info={'id': 'test'}, remote='10.10.4.214', transport=Mock())
+                request.transport.get_write_buffer_size.return_value = 123
+                response = SimpleNamespace(prepared=True, prepare=AsyncMock())
+                frame = (42, time.monotonic() - (2 if frame_result == 'stale' else 0), JPEG)
+                sequence = [frame_result] if isinstance(frame_result, BaseException) else [frame, asyncio.TimeoutError(secret)]
+                with patch('server.web.StreamResponse', return_value=response), \
+                     patch('server.next_frame', new=AsyncMock(side_effect=sequence)), \
+                     patch('server.bounded_write', new=AsyncMock(side_effect=write_error)), \
+                     self.assertLogs('gateway', level='INFO') as captured:
+                    if expected == 'handler_cancelled':
+                        with self.assertRaises(asyncio.CancelledError): await stream(request)
+                    else:
+                        await stream(request)
+                logs = '\n'.join(captured.output)
+                self.assertIn('event=stream_open', logs)
+                self.assertIn('event=stream_close reason=' + expected + ' phase=' + phase, logs)
+                self.assertIn('peer=10.10.4.214', logs)
+                self.assertIn('source_failures=7', logs)
+                self.assertNotIn(secret, logs)
+                if expected == 'client_write_timeout': self.assertIn('buffered_bytes=33000', logs)
+                if expected == 'source_stall_timeout':
+                    self.assertIn('frames_sent=1', logs)
+                    self.assertIn('last_sequence=42', logs)
+                worker.unsubscribe.assert_called_once()
+
+    async def test_write_timeout_logs_buffer_before_transport_abort(self):
+        aborted = asyncio.Event()
+        async def blocked_write(data):
+            await aborted.wait()
+            raise ConnectionResetError('private error details')
+        transport = Mock()
+        transport.get_write_buffer_size.return_value = 45678
+        transport.abort.side_effect = aborted.set
+        request = SimpleNamespace(transport=transport)
+        response = SimpleNamespace(write=blocked_write)
+        with self.assertRaises(StreamWriteTimeout) as caught:
+            await bounded_write(response, request, JPEG)
+        self.assertEqual(caught.exception.buffered_bytes, 45678)
+        transport.abort.assert_called_once()
 
 
 if __name__ == '__main__': unittest.main()

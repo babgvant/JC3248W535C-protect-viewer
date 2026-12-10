@@ -150,6 +150,26 @@ python3 tools/deploy.py status
 docker compose logs --tail 100 gateway
 ```
 
+For intermittent viewer freezes, update the Pi checkout and deploy the logging changes with `python3 tools/deploy.py update`, then collect the connection summaries:
+
+```sh
+docker compose logs --since 10m --timestamps gateway
+```
+
+Each accepted stream logs `event=stream_open` and `event=stream_close` with a camera ID, a process-local `connection` number and the peer IP. Close summaries include the phase, duration, completed frame/byte writes, last completed and attempted frame sequences, last/max write time, pending transport buffer bytes, latest source-frame age and source failure count. Frame/byte counts measure completed application writes, not delivery acknowledgements. A source age of `-1` means no source frame has arrived yet. Logs include timestamps and omit authorization headers, source URLs and raw exception/FFmpeg text.
+
+| Close reason | Meaning |
+|---|---|
+| `client_write_timeout` | A frame write remained blocked for the one-second limit; `buffered_bytes` is sampled before aborting the transport. Fresh `source_age_s` with this reason points toward delivery/backpressure on this viewer connection. |
+| `client_connection_error` | A socket closed or failed during `phase`; inspect `error_type` and numeric `errno`. This alone does not identify which endpoint initiated the failure. |
+| `source_start_timeout` | No first frame arrived within the startup deadline (normally eight seconds). |
+| `source_stall_timeout` | No next frame arrived within four seconds. |
+| `stale_queued_frame` | The queued frame was already more than one second old. |
+| `handler_cancelled` | The HTTP handler was cancelled, for example during service shutdown. |
+| `internal_error` | An unexpected handler error; `error_type` identifies its class. |
+
+Worker retry warnings also identify `source_read_timeout`, `source_process_error`, `invalid_jpeg` or `source_ended`, plus the FFmpeg return code when available. The existing retry and connection deadlines are unchanged. After reproducing a freeze, compare the close summary for the viewer's IP with its `net`/`stats` logs. These changes run on the Pi gateway and do not require another firmware flash.
+
 The container can be `healthy` while a camera is unavailable: the health check tests the HTTP server, not camera playback. A memory-cgroup warning means Docker cannot enforce the memory limit; it does not establish a decoder failure.
 
 Run the probe and print its result together, using the running container's installed code and mounted camera settings, with no decoder overrides:
